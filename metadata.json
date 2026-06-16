@@ -1,0 +1,10 @@
+{
+  "name": "RoboTutor Al-Hakeem",
+  "description": "An advanced AI-powered Arabic language tutor specializing in 'Arglisch' (Arabic transliteration) for global learners, featuring a secure gateway for authorized students.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
