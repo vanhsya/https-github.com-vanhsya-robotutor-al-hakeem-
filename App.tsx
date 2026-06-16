@@ -1,6 +1,6 @@
 
 import React, { useState, useRef, useEffect } from 'react';
-import { generateTutorResponse, generateAudio } from './services/geminiService';
+import { generateTutorResponse, generateAudio, generateTutorResponseStream } from './services/geminiService';
 import { Message, Role } from './types';
 import { RobotAvatar } from './components/RobotAvatar';
 import { 
@@ -15,7 +15,11 @@ import {
   Languages, 
   HelpCircle,
   AlertCircle,
-  LogOut
+  LogOut,
+  Sliders,
+  Settings,
+  Cpu,
+  Info
 } from 'lucide-react';
 
 const App: React.FC = () => {
@@ -31,6 +35,12 @@ const App: React.FC = () => {
   const [voiceLang, setVoiceLang] = useState<'en-US' | 'ar-SA'>('en-US');
   const [interimTranscript, setInterimTranscript] = useState('');
   const [isBotSpeaking, setIsBotSpeaking] = useState(false);
+  
+  // High Performance voice engine state customization
+  const [voiceEngine, setVoiceEngine] = useState<'device' | 'neural'>('device');
+  const [voiceRate, setVoiceRate] = useState<number>(1.12); // Speed optimized
+  const [autoSpeak, setAutoSpeak] = useState<boolean>(true);
+  const [showVoiceSettings, setShowVoiceSettings] = useState<boolean>(false);
   
   const scrollRef = useRef<HTMLDivElement>(null);
   const recognitionRef = useRef<any>(null);
@@ -148,7 +158,31 @@ const App: React.FC = () => {
     }
   };
 
+  // Load browser voices on initiation for optimized instant playback
+  useEffect(() => {
+    if ('speechSynthesis' in window) {
+      const loadVoices = () => {
+        window.speechSynthesis.getVoices();
+      };
+      loadVoices();
+      window.speechSynthesis.onvoiceschanged = loadVoices;
+      return () => {
+        if (window.speechSynthesis) {
+          window.speechSynthesis.onvoiceschanged = null;
+        }
+      };
+    }
+  }, []);
+
   const stopAudio = () => {
+    // 1. Cancel local browser synthesizers immediately
+    if ('speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (err) {}
+    }
+    
+    // 2. Halt pending network audio streaming client
     if (activeAudioSourceRef.current) {
       try {
         activeAudioSourceRef.current.stop();
@@ -157,56 +191,120 @@ const App: React.FC = () => {
       }
       activeAudioSourceRef.current = null;
     }
+    
     setIsBotSpeaking(false);
+  };
+
+  const speakDeviceSync = (rawText: string) => {
+    stopAudio();
+    if (!('speechSynthesis' in window)) {
+      setError("Local voice support not detected on this browser.");
+      return;
+    }
+
+    try {
+      setIsBotSpeaking(true);
+
+      // Clean markdown tags, emojis, and formatting for dynamic, high-speed human listening rhythm
+      const cleaned = rawText
+        .replace(/[*#`_\-]/g, ' ') 
+        .replace(/\[.*?\]/g, '')  
+        .replace(/\(.*?\)/g, '')
+        .replace(/Al-Hakeem:?/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      const utterance = new SpeechSynthesisUtterance(cleaned);
+      const availableVoices = window.speechSynthesis.getVoices();
+      
+      let voiceMatch = null;
+      if (voiceLang === 'ar-SA') {
+        voiceMatch = availableVoices.find(v => v.lang.toLowerCase().startsWith('ar')) || 
+                     availableVoices.find(v => v.lang.toLowerCase().includes('sa'));
+        utterance.lang = 'ar-SA';
+      } else {
+        voiceMatch = availableVoices.find(v => v.lang.toLowerCase().startsWith('en')) || 
+                     availableVoices.find(v => v.lang.toLowerCase().includes('us'));
+        utterance.lang = 'en-US';
+      }
+
+      if (voiceMatch) {
+         utterance.voice = voiceMatch;
+      }
+
+      utterance.rate = voiceRate; // customized user slider rate (defaults to 1.12x for snappy flow!)
+      utterance.pitch = 1.0;
+
+      utterance.onend = () => {
+        setIsBotSpeaking(false);
+      };
+
+      utterance.onerror = (e) => {
+        console.error("Local synth error:", e);
+        setIsBotSpeaking(false);
+      };
+
+      window.speechSynthesis.speak(utterance);
+    } catch (e) {
+      console.error("Local synthesizer exception:", e);
+      setIsBotSpeaking(false);
+    }
   };
 
   const playAudioResponse = async (text: string) => {
     stopAudio();
-    const base64 = await generateAudio(text);
-    if (base64) {
-      try {
-        setIsBotSpeaking(true);
-        const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-        if (!AudioContextClass) {
-          throw new Error("Web Audio API is not supported.");
-        }
-        
-        // Recreate context to ensure it runs correctly on browser interactions
-        const audioCtx = new AudioContextClass();
-        audioContextRef.current = audioCtx;
+    
+    if (voiceEngine === 'device') {
+      // 100% Client-Side Instant Speech (No Network Delay!)
+      speakDeviceSync(text);
+    } else {
+      // High-Quality Gemini Generative Neural Audio Synthesis
+      const base64 = await generateAudio(text);
+      if (base64) {
+        try {
+          setIsBotSpeaking(true);
+          const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+          if (!AudioContextClass) {
+            throw new Error("Web Audio API is not supported.");
+          }
+          
+          // Recreate context to ensure it runs correctly on browser interactions
+          const audioCtx = new AudioContextClass();
+          audioContextRef.current = audioCtx;
 
-        const binaryString = window.atob(base64);
-        const len = binaryString.length;
-        const bytes = new Uint8Array(len);
-        for (let i = 0; i < len; i++) {
-          bytes[i] = binaryString.charCodeAt(i);
-        }
+          const binaryString = window.atob(base64);
+          const len = binaryString.length;
+          const bytes = new Uint8Array(len);
+          for (let i = 0; i < len; i++) {
+            bytes[i] = binaryString.charCodeAt(i);
+          }
 
-        // Convert raw 16-bit PCM buffer to Float32Array
-        const int16 = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2);
-        const float32 = new Float32Array(int16.length);
-        for (let i = 0; i < int16.length; i++) {
-          float32[i] = int16[i] / 32768.0;
-        }
+          // Convert raw 16-bit PCM buffer to Float32Array
+          const int16 = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2);
+          const float32 = new Float32Array(int16.length);
+          for (let i = 0; i < int16.length; i++) {
+            float32[i] = int16[i] / 32768.0;
+          }
 
-        // Setup buffer source at Gemini prebuilt voice sample rate (24000Hz)
-        const buffer = audioCtx.createBuffer(1, float32.length, 24000);
-        buffer.getChannelData(0).set(float32);
+          // Setup buffer source at Gemini prebuilt voice sample rate (24000Hz)
+          const buffer = audioCtx.createBuffer(1, float32.length, 24000);
+          buffer.getChannelData(0).set(float32);
 
-        const source = audioCtx.createBufferSource();
-        source.buffer = buffer;
-        source.connect(audioCtx.destination);
-        
-        source.onended = () => {
+          const source = audioCtx.createBufferSource();
+          source.buffer = buffer;
+          source.connect(audioCtx.destination);
+          
+          source.onended = () => {
+            setIsBotSpeaking(false);
+            audioCtx.close();
+          };
+
+          activeAudioSourceRef.current = source;
+          source.start(0);
+        } catch (err) {
+          console.error("Audio playback element error:", err);
           setIsBotSpeaking(false);
-          audioCtx.close();
-        };
-
-        activeAudioSourceRef.current = source;
-        source.start(0);
-      } catch (err) {
-        console.error("Audio playback element error:", err);
-        setIsBotSpeaking(false);
+        }
       }
     }
   };
@@ -225,10 +323,12 @@ const App: React.FC = () => {
       }
     }
 
+    const currentMsgText = input.trim();
+
     const userMsg: Message = {
       id: Date.now().toString(),
       role: Role.USER,
-      content: input,
+      content: currentMsgText,
       timestamp: new Date()
     };
 
@@ -236,26 +336,51 @@ const App: React.FC = () => {
     setInput('');
     setIsThinking(true);
 
+    const botMsgId = (Date.now() + 1).toString();
+    const botMsgPlaceholder: Message = {
+      id: botMsgId,
+      role: Role.BOT,
+      content: "",
+      timestamp: new Date()
+    };
+
     const history = messages.map(m => ({
       role: m.role === Role.USER ? 'user' as const : 'model' as const,
       parts: [{ text: m.content }]
     }));
 
-    const botContent = await generateTutorResponse(input, history, true);
-    
-    const botMsg: Message = {
-      id: (Date.now() + 1).toString(),
-      role: Role.BOT,
-      content: botContent,
-      timestamp: new Date()
-    };
+    try {
+      let isThinkingShutOff = false;
+      const botResponse = await generateTutorResponseStream(
+        currentMsgText,
+        history,
+        true,
+        (streamedSoFar) => {
+          if (!isThinkingShutOff) {
+            setIsThinking(false);
+            isThinkingShutOff = true;
+            setMessages(prev => [...prev, botMsgPlaceholder]);
+          }
+          setMessages(prev => 
+            prev.map(m => m.id === botMsgId ? { ...m, content: streamedSoFar } : m)
+          );
+        }
+      );
 
-    setMessages(prev => [...prev, botMsg]);
-    setIsThinking(false);
-    
-    // Auto-read bot messages if short
-    if (botContent.length < 200) {
-      playAudioResponse(botContent);
+      setIsThinking(false);
+
+      // Trigger automatic audio play if activated
+      if (autoSpeak) {
+        if (botResponse.length < 450) {
+          playAudioResponse(botResponse);
+        }
+      }
+    } catch (err) {
+      console.error("Chat Stream Error:", err);
+      setIsThinking(false);
+      setMessages(prev => prev.filter(m => m.id !== botMsgId));
+      setError("Temporary wireless linkage loss. Please try to re-submit.");
+      setTimeout(() => setError(null), 4000);
     }
   };
 
@@ -330,6 +455,17 @@ const App: React.FC = () => {
             </button>
           )}
           <button 
+            onClick={() => setShowVoiceSettings(!showVoiceSettings)}
+            className={`p-2 transition-colors border rounded-xl ${
+              showVoiceSettings 
+                ? 'text-sky-400 bg-sky-950/40 border-sky-800' 
+                : 'text-slate-500 hover:text-sky-400 bg-slate-900/40 border-sky-950'
+            }`}
+            title="Audio Core Parameters"
+          >
+            <Sliders className="w-5 h-5" />
+          </button>
+          <button 
             onClick={() => window.location.reload()}
             className="p-2 text-slate-500 hover:text-sky-400 transition-colors bg-slate-900/40 border border-sky-950 rounded-xl"
             title="Reset Conversation"
@@ -397,6 +533,95 @@ const App: React.FC = () => {
       <footer className="glass p-4 border-t border-sky-900/30 bg-slate-950/80">
         <div className="max-w-3xl mx-auto relative space-y-3">
           
+          {/* Audio Core Control Drawer */}
+          {showVoiceSettings && (
+            <div className="border border-sky-900/50 bg-slate-950/90 rounded-2xl p-4 space-y-3 animate-in fade-in slide-in-from-bottom-2 duration-200 shadow-2xl">
+              <div className="flex items-center justify-between border-b border-sky-950 pb-2">
+                <div className="flex items-center gap-2">
+                  <Sliders className="w-4 h-4 text-sky-400 animate-spin-slow" />
+                  <span className="text-xs font-bold text-sky-400 tracking-wider font-mono uppercase">Audio Core Parameters</span>
+                </div>
+                <span className="text-[9px] text-slate-500 uppercase tracking-widest font-mono">v3.5 // IN-BROWSER ACCELERATOR</span>
+              </div>
+              
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs font-mono">
+                {/* TTS engine switcher */}
+                <div className="space-y-1.5">
+                  <label className="text-slate-400 block text-[9px] uppercase tracking-wider">Acoustic Synth Mode</label>
+                  <div className="flex bg-slate-900 rounded-lg p-0.5 border border-sky-950">
+                    <button
+                      type="button"
+                      onClick={() => setVoiceEngine('device')}
+                      className={`flex-1 py-1 rounded-md transition-all text-[9px] uppercase tracking-wider ${
+                        voiceEngine === 'device' 
+                          ? 'bg-sky-600 text-white font-bold shadow-md' 
+                          : 'text-slate-500 hover:text-sky-400'
+                      }`}
+                      title="Skip cloud latency: use instant local browser speaker utility"
+                    >
+                      🚀 Instant Device
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVoiceEngine('neural')}
+                      className={`flex-1 py-1 rounded-md transition-all text-[9px] uppercase tracking-wider ${
+                        voiceEngine === 'neural' 
+                          ? 'bg-sky-600 text-white font-bold shadow-md' 
+                          : 'text-slate-500 hover:text-sky-400'
+                      }`}
+                      title="Cloud high fidelity robot tone synthesis"
+                    >
+                      🤖 Neural Cloud
+                    </button>
+                  </div>
+                </div>
+
+                {/* Speed Slider */}
+                <div className="space-y-1">
+                  <div className="flex justify-between items-center text-[9px] uppercase tracking-wider text-slate-400">
+                    <span>Speech Rhythm (Rate)</span>
+                    <span className="text-sky-400 font-bold font-mono">{voiceRate}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0.8"
+                    max="1.7"
+                    step="0.05"
+                    value={voiceRate}
+                    onChange={(e) => setVoiceRate(parseFloat(e.target.value))}
+                    className="w-full h-1.5 accent-sky-500 cursor-pointer bg-slate-900 rounded-lg appearance-none border border-sky-950"
+                  />
+                </div>
+
+                {/* Auto speaking checkbox toggle */}
+                <div className="space-y-1.5">
+                  <label className="text-slate-400 block text-[9px] uppercase tracking-wider">Speech Autoplayback</label>
+                  <button
+                    type="button"
+                    onClick={() => setAutoSpeak(!autoSpeak)}
+                    className={`w-full py-1 rounded-md border text-[9px] uppercase font-bold tracking-wider transition-all ${
+                      autoSpeak 
+                        ? 'bg-emerald-950/20 text-emerald-400 border-emerald-900/50 hover:bg-emerald-950/40 ' 
+                        : 'bg-slate-900 text-slate-500 border-sky-950 hover:text-slate-400'
+                    }`}
+                  >
+                    {autoSpeak ? "✅ Autoplay ON" : "❌ Manual Speak"}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex gap-2 text-[10px] text-slate-400 bg-sky-950/20 border border-sky-900/20 p-2.5 rounded-xl leading-relaxed">
+                <Info className="w-3.5 h-3.5 text-sky-500 shrink-0 mt-0.5" />
+                <p>
+                  {voiceEngine === 'device' 
+                    ? "Instant Device skips standard server request cycles to speak the streamed response using client synthesizers with absolutely zero network latency." 
+                    : "Neural Cloud routes completed streaming outputs through deep generative models to yield advanced robotic expressions."
+                  }
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Audio controls bar */}
           <div className="flex items-center justify-between text-xs px-2">
             <div className="flex items-center gap-2">
